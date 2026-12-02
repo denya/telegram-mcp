@@ -201,10 +201,7 @@ def engine_config_error(engine: str) -> Optional[str]:
     Checked before any download, so a misconfigured engine costs nothing.
     """
     if engine == "groq" and not os.getenv("GROQ_API_KEY"):
-        return (
-            "GROQ_API_KEY is not configured on this server. "
-            "Use another engine or set GROQ_API_KEY."
-        )
+        return "GROQ_API_KEY is not configured on this server. Use another engine or set GROQ_API_KEY."
     if engine == "openai" and not os.getenv("TELEGRAM_TRANSCRIBE_OPENAI_URL", "").strip():
         return (
             "TELEGRAM_TRANSCRIBE_OPENAI_URL is not configured on this server. Set it to the "
@@ -252,25 +249,10 @@ def _too_large(size: int, limit: int, cfg: HttpEngineConfig) -> dict:
     }
 
 
-DEFAULT_CACHE_DIR = "data/transcripts"
-
-
 def cache_dir() -> Path:
-    raw = os.getenv("TELEGRAM_TRANSCRIPT_CACHE_DIR")
-    if raw:
-        d = Path(raw)
-        d.mkdir(parents=True, exist_ok=True)
-    else:
-        # The default is relative to the working directory, which is wherever the MCP client
-        # started the server: often "/" or another read-only folder when the installed
-        # `telegram-mcp` script is used. Fall back to a per-user cache instead of failing
-        # every listing that contains a voice message.
-        d = Path(DEFAULT_CACHE_DIR)
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            d = Path.home() / ".cache" / "telegram-mcp" / "transcripts"
-            d.mkdir(parents=True, exist_ok=True)
+    raw = os.getenv("TELEGRAM_TRANSCRIPT_CACHE_DIR", "data/transcripts")
+    d = Path(raw)
+    d.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(d, 0o700)
     except OSError:
@@ -732,10 +714,9 @@ async def transcribe_cached(
 # ---------------------------------------------------------------------------
 #
 # Groq is not a free call like native transcription: each voice message costs
-# a download + upload (and a self-hosted engine costs CPU time). Without a
-# budget, get_history(limit=100) on a chat with a few dozen voice messages
-# would turn into a few dozen downloads/uploads on every read.
-# See TELEGRAM_TRANSCRIBE_MAX_VOICES / _MAX_SECONDS.
+# a download + upload (and a self-hosted engine costs CPU time). Without a budget, get_history(limit=100) on a chat with
+# a few dozen voice messages would turn into a few dozen downloads/uploads on
+# every read. See TELEGRAM_TRANSCRIBE_MAX_VOICES / _MAX_SECONDS.
 
 
 class TranscribeBudget:
@@ -849,10 +830,7 @@ def render_voice_text(info: dict) -> str:
     label = f"voice {format_duration(info['duration'])}"
     status = info["transcript_status"]
     if status == "ready":
-        return (
-            f"{label} | transcript ({info['transcript_source']}, not verbatim): "
-            f"{info['transcript']}"
-        )
+        return f"{label} | transcript ({info['transcript_source']}, not verbatim): {info['transcript']}"
     if status == "pending":
         return f"{label} | transcript pending"
     return label

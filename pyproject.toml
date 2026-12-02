@@ -25,9 +25,8 @@ requires-python = ">=3.10"
 dependencies = [
     "dotenv>=0.9.9",
     "httpx>=0.28.1",
-    "mcp[cli]>=1.30.0,<2",
+    "mcp[cli]>=1.8.0,<2",
     "pillow>=11.0.0",
-    "pypdf>=4.0.0",
     "python-dotenv>=1.1.0",
     "python-json-logger>=3.3.0",
     "qrcode>=8.2",
@@ -54,7 +53,7 @@ whisper = [
 
 [tool.setuptools]
 py-modules = ["main", "migrate_session", "sanitize", "session_string_generator"]
-packages = ["telegram_mcp", "telegram_mcp.tools", "telegram_mcp.transport"]
+packages = ["telegram_mcp", "telegram_mcp.tools"]
 
 [project.scripts]
 telegram-mcp = "main:main"
@@ -65,7 +64,18 @@ telegram-mcp-migrate-session = "migrate_session:main"
 line-length = 99
 target-version = ['py311']
 
-# flake8 config lives in .flake8 (flake8 does not read pyproject.toml)
+[tool.flake8]
+ignore = ["E203", "E501", "W503"]
+max-line-length = 99
+max-complexity = 10
+exclude = [
+    ".git",
+    "__pycache__",
+    ".venv",
+    "build",
+    "dist",
+    "docs/source/conf.py",
+]
 
 [dependency-groups]
 dev = [
@@ -79,7 +89,6 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "--strict-markers",
     "--strict-config",

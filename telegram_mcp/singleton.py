@@ -28,9 +28,8 @@ split-tunnel hosts). Where every instance shares one egress IP,
 holders coexist with each other, but a shared holder and an exclusive
 holder never overlap, so an operator who never opted in keeps the
 exclusive guarantee. (On Windows, ``msvcrt`` byte-range locks have no
-shared mode; it is emulated with one locked byte per shared holder.) The
-exclusive holder leaves its PID in the lock file so a refused contender can
-name it.
+shared mode; a shared holder there takes no lock at all.) The exclusive
+holder leaves its PID in the lock file so a refused contender can name it.
 """
 
 from __future__ import annotations
@@ -45,41 +44,25 @@ from typing import IO, Optional
 if os.name == "nt":
     import msvcrt
 
-    # msvcrt byte-range locks have no shared mode, so emulate one: an exclusive
-    # holder locks byte 0 plus every shared slot, a shared holder locks one free
-    # slot. Shared holders then coexist, and neither kind overlaps an exclusive
-    # one. Locking past the end of the file is allowed.
-    _SHARED_SLOTS = 64
-    # Windows locks are mandatory, so the exclusive holder writes its PID past
-    # the locked bytes, where a refused contender can still read it.
-    _PID_OFFSET = 1 + _SHARED_SLOTS
-
-    def _lock_range(fh: IO, start: int, length: int) -> bool:
+    def _try_lock(fh: IO, shared: bool = False) -> bool:
+        if shared:
+            return True  # no shared byte-range locks on Windows; see module docstring
         try:
-            fh.seek(start)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, length)
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
         except OSError:
             return False
-        fh.locked_range = (start, length)
-        return True
-
-    def _try_lock(fh: IO, shared: bool = False) -> bool:
-        if not shared:
-            return _lock_range(fh, 0, 1 + _SHARED_SLOTS)
-        return any(_lock_range(fh, 1 + slot, 1) for slot in range(_SHARED_SLOTS))
 
     def _unlock(fh: IO) -> None:
-        start, length = getattr(fh, "locked_range", (0, 1 + _SHARED_SLOTS))
         try:
-            fh.seek(start)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, length)
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
 
 else:
     import fcntl
-
-    _PID_OFFSET = 0
 
     def _try_lock(fh: IO, shared: bool = False) -> bool:
         try:
@@ -173,18 +156,14 @@ class SessionLock:
     def holder_pid(self) -> Optional[int]:
         """PID left in the lock file by the current exclusive holder, if any.
 
-        Best effort: a shared holder records nothing (there may be several).
+        Best effort: Windows refuses to read a locked byte range, and a shared
+        holder records nothing (there may be several).
         """
         try:
-            with open(self.path, "rb") as fh:
-                fh.seek(_PID_OFFSET)
-                text = fh.read().decode("ascii", "replace").strip()
+            text = self.path.read_text().strip()
         except OSError:
             return None
-        parts = text.split()
-        if parts and parts[0].isdigit() and int(parts[0]) > 0:
-            return int(parts[0])
-        return None
+        return int(text) if text.isdigit() else None
 
     def _record_holder(self, shared: bool) -> None:
         # Exclusive holders leave their PID for a refused contender to report;
@@ -192,8 +171,7 @@ class SessionLock:
         self._clear_holder()
         if not shared:
             try:
-                self._fh.seek(0)
-                self._fh.write(" " * _PID_OFFSET + str(os.getpid()))
+                self._fh.write(str(os.getpid()))
                 self._fh.flush()
             except OSError:
                 pass
@@ -201,8 +179,7 @@ class SessionLock:
     def _clear_holder(self) -> None:
         try:
             self._fh.seek(0)
-            self._fh.truncate(0)
-            self._fh.flush()
+            self._fh.truncate()
         except OSError:
             pass
 

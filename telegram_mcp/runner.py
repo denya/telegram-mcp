@@ -63,48 +63,6 @@ def _session_lock_shared() -> bool:
     return raw == "shared"
 
 
-def _normalize_username(value) -> str:
-    return (value or "").strip().lstrip("@").casefold()
-
-
-def _expected_username(label: str) -> str:
-    """TELEGRAM_EXPECTED_USERNAME_<LABEL>, else TELEGRAM_EXPECTED_USERNAME; "" if unset."""
-    raw = os.getenv(f"TELEGRAM_EXPECTED_USERNAME_{label.upper()}") or os.getenv(
-        "TELEGRAM_EXPECTED_USERNAME"
-    )
-    return _normalize_username(raw)
-
-
-async def _verify_expected_username(label: str, client) -> None:
-    """Refuse to serve a session logged in to a different account."""
-    expected = _expected_username(label)
-    if not expected:
-        return
-
-    me = await client.get_me()
-    usernames = {_normalize_username(getattr(me, "username", None))}
-    for entry in getattr(me, "usernames", None) or []:
-        if getattr(entry, "active", False):
-            usernames.add(_normalize_username(getattr(entry, "username", None)))
-    usernames.discard("")
-
-    if expected in usernames:
-        return
-
-    try:
-        await client.disconnect()
-    except Exception:
-        pass
-    raise RuntimeError(
-        f"Telegram client '{label}' is logged in to a different account than "
-        f"TELEGRAM_EXPECTED_USERNAME_{label.upper()} / TELEGRAM_EXPECTED_USERNAME expects."
-    )
-
-
-class _NotAuthorized(RuntimeError):
-    """The session connects but was never logged in."""
-
-
 async def _connect_authorized_client(label, client) -> None:
     # First, prevent our own duplicate-spawn case outright: a per-session lock
     # means a second instance of this server never even attempts to connect
@@ -147,40 +105,23 @@ async def _connect_authorized_client(label, client) -> None:
                 pass
             await asyncio.sleep(delay)
 
-    if await client.is_user_authorized():
-        await _verify_expected_username(label, client)
-        return
-
-    raise _NotAuthorized(
-        f"Telegram client '{label}' is not authorized. Interactive phone login "
-        "is disabled for the MCP server because it runs over stdio. Generate a "
-        "session string with `uv run session_string_generator.py`, then set "
-        "TELEGRAM_SESSION_STRING or TELEGRAM_SESSION_STRING_<LABEL> in .env. "
-        "For existing file sessions, run the login outside the MCP server first."
-    )
-
-
-async def _connect_or_skip(label, client) -> None:
-    """Connect one account; drop an optional one that was never logged in."""
-    try:
-        await _connect_authorized_client(label, client)
-    except _NotAuthorized:
-        if label not in _runtime.OPTIONAL_ACCOUNTS:
-            raise
-        lock = _session_locks.pop(label, None)
-        if lock is not None:
-            lock.release()
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        clients.pop(label, None)
-        print(
-            f"Skipping account '{label}': TELEGRAM_SESSION_NAME names a session that is not "
-            "logged in, and labelled accounts are configured. Unset TELEGRAM_SESSION_NAME "
-            "or log that session in to use it as the default account.",
-            file=sys.stderr,
+    if not await client.is_user_authorized():
+        raise RuntimeError(
+            f"Telegram client '{label}' is not authorized. Interactive phone login "
+            "is disabled for the MCP server because it runs over stdio. Generate a "
+            "session string with `uv run session_string_generator.py`, then set "
+            "TELEGRAM_SESSION_STRING or TELEGRAM_SESSION_STRING_<LABEL> in .env. "
+            "For existing file sessions, run the login outside the MCP server first."
         )
+    
+    # Ensure the update loop starts: Telethon's update loop (_updates_handle) may not
+    # start automatically on connect(). Trigger it by calling get_me(), which forces
+    # the client to begin receiving updates. Without this, handlers receive nothing.
+    try:
+        await client.get_me()
+        print(f"Update loop started for '{label}'.", file=sys.stderr)
+    except Exception as start_exc:
+        print(f"Warning: Failed to start update loop for '{label}': {start_exc}", file=sys.stderr)
 
 
 def _configure_transport_security() -> None:
@@ -220,7 +161,18 @@ async def _serve(transport: str) -> None:
         mcp.settings.port = int(os.getenv("MCP_PORT", "8765"))
         _configure_transport_security()
         if transport == "http":
-            await mcp.run_streamable_http_async()
+            listen_fd = os.getenv("BOX_LISTEN_FD", "").strip()
+            if listen_fd:
+                # box: serve on the listening socket inherited from box-mcp-supervisor.py, which keeps the
+                # port open across restarts so connected mcp-proxy clients queue instead of being refused.
+                import uvicorn
+
+                config = uvicorn.Config(
+                    mcp.streamable_http_app(), fd=int(listen_fd), log_level=mcp.settings.log_level.lower()
+                )
+                await uvicorn.Server(config).serve()
+            else:
+                await mcp.run_streamable_http_async()
         else:
             await mcp.run_sse_async()
     else:
@@ -228,40 +180,113 @@ async def _serve(transport: str) -> None:
         await mcp.run_stdio_async()
 
 
+async def _keepalive_loop(label: str, client: TelegramClient) -> None:
+    """Keepalive loop per client: reconnect on disconnect, catch_up for gap recovery."""
+    import logging
+    logger = logging.getLogger("telegram_mcp")
+    
+    while True:
+        try:
+            await asyncio.sleep(600)  # 10 minutes
+            
+            # Reconnect if disconnected
+            if not client.is_connected():
+                logger.warning(f"Client '{label}' disconnected; reconnecting...")
+                try:
+                    await client.connect()
+                    if not await client.is_user_authorized():
+                        await client.start()
+                    # Restart update loop after reconnect
+                    await client.get_me()
+                    logger.warning(f"Reconnected '{label}' and restarted update loop.")
+                except Exception as conn_exc:
+                    logger.error(f"Reconnect failed for '{label}': {conn_exc}")
+                    continue
+            
+            # Check if update loop is alive
+            uh = getattr(client, "_updates_handle", None)
+            if uh is None or uh.done():
+                logger.warning(
+                    f"Update loop for '{label}' is not running (connected={client.is_connected()}). "
+                    "Restarting..."
+                )
+                try:
+                    await client.get_me()  # Trigger update loop restart
+                    logger.warning(f"Update loop restarted for '{label}'.")
+                except Exception as restart_exc:
+                    logger.error(f"Failed to restart update loop for '{label}': {restart_exc}")
+                    continue
+            
+            # Gap recovery: catch up on missed updates (every 10 min)
+            try:
+                await client.catch_up()
+            except Exception as catch_exc:
+                logger.debug(f"catch_up for '{label}': {catch_exc}")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error(f"Keepalive error for '{label}': {exc}")
+            await asyncio.sleep(60)
+
+
 async def _main() -> None:
+    keepalive_tasks = []
     try:
         labels = ", ".join(clients.keys())
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
-        await asyncio.gather(*(_connect_or_skip(label, cl) for label, cl in list(clients.items())))
-        labels = ", ".join(clients.keys())
+        await asyncio.gather(
+            *(_connect_authorized_client(label, cl) for label, cl in clients.items())
+        )
+
+        # Start keepalive loops for each client (monitors update loop, reconnects, catch_up)
+        for label, cl in clients.items():
+            task = asyncio.create_task(_keepalive_loop(label, cl))
+            keepalive_tasks.append(task)
+        print(f"Started keepalive for {len(clients)} client(s).", file=sys.stderr)
 
         # Warm entity caches — StringSession has no persistent cache,
         # so fetch all dialogs once per client to populate them.
         # Runs in background: blocking startup on this (e.g. under a
         # GetDialogsRequest flood wait) makes MCP clients time out, and
         # resolve_entity() re-warms the cache on miss anyway.
-        print("Warming entity caches (background)...", file=sys.stderr)
+        # Set TELEGRAM_SKIP_CACHE_WARM=1 to skip this and avoid startup flood waits.
+        if not _runtime._parse_bool_env(os.getenv("TELEGRAM_SKIP_CACHE_WARM"), False):
+            print("Warming entity caches (background)...", file=sys.stderr)
 
-        async def _warm_caches() -> None:
-            async def _warm_client(label: str, cl: TelegramClient) -> None:
+            async def _warm_caches() -> None:
+                async def _warm_client(label: str, cl: TelegramClient) -> None:
+                    try:
+                        await cl.get_dialogs()
+                        # Initial catch_up after cache warm
+                        try:
+                            await cl.catch_up()
+                            print(f"Initial catch_up complete for '{label}'.", file=sys.stderr)
+                        except Exception:
+                            pass
+                    except BotMethodInvalidError:
+                        print(
+                            f"Skipping entity cache pre-warm for bot client '{label}' (dialogs restricted for bots).",
+                            file=sys.stderr,
+                        )
+                    except Exception as exc:
+                        print(f"Entity cache warm failed for '{label}': {exc}", file=sys.stderr)
+
                 try:
-                    await cl.get_dialogs()
-                except BotMethodInvalidError:
-                    print(
-                        f"Skipping entity cache pre-warm for bot client "
-                        f"'{label}' (dialogs restricted for bots).",
-                        file=sys.stderr,
-                    )
-                except Exception as exc:
-                    print(f"Entity cache warm failed for '{label}': {exc}", file=sys.stderr)
+                    await asyncio.gather(*(_warm_client(label, cl) for label, cl in clients.items()))
+                    print("Entity caches warmed.", file=sys.stderr)
+                except Exception as warm_exc:
+                    print(f"Entity cache warm failed: {warm_exc}", file=sys.stderr)
 
-            try:
-                await asyncio.gather(*(_warm_client(label, cl) for label, cl in clients.items()))
-                print("Entity caches warmed.", file=sys.stderr)
-            except Exception as warm_exc:
-                print(f"Entity cache warm failed: {warm_exc}", file=sys.stderr)
+            warm_task = asyncio.create_task(_warm_caches())
+        else:
+            print("Skipping entity cache warm (TELEGRAM_SKIP_CACHE_WARM=1).", file=sys.stderr)
 
-        asyncio.create_task(_warm_caches())
+        try:  # box: start the incoming-event feed (and dialog poller) at startup when TELEGRAM_EVENT_FEED=1
+            from telegram_mcp.tools.events import start_event_feed_at_startup
+
+            start_event_feed_at_startup()
+        except Exception as feed_exc:
+            print(f"Incoming event feed startup failed: {feed_exc}", file=sys.stderr)
 
         transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
 
@@ -280,8 +305,7 @@ async def _main() -> None:
             host = os.getenv("MCP_HOST", "127.0.0.1")
             port = os.getenv("MCP_PORT", "8765")
             print(
-                f"Telegram client(s) started ({labels}). Running MCP server "
-                f"({transport}) on {host}:{port}...",
+                f"Telegram client(s) started ({labels}). Running MCP server ({transport}) on {host}:{port}...",
                 file=sys.stderr,
             )
         else:
@@ -312,6 +336,12 @@ async def _main() -> None:
             )
         sys.exit(1)
     finally:
+        # Cancel keepalive tasks
+        for task in keepalive_tasks:
+            task.cancel()
+        if keepalive_tasks:
+            await asyncio.gather(*keepalive_tasks, return_exceptions=True)
+        
         try:
             await asyncio.gather(
                 *(cl.disconnect() for cl in clients.values()), return_exceptions=True
@@ -342,19 +372,13 @@ def main() -> None:
     # send_file is not exposed is a valid configuration, so the name check
     # has to see the full tool set.
     _runtime._apply_file_extension_overrides()
-    hidden, excluded = _runtime._apply_exposed_tools_mode()
+    hidden = _runtime._apply_exposed_tools_mode()
     if hidden:
         # These names are the menu for the "+" allowlist; without this line the
         # only way to find them is reading the tool annotations in the source.
         print(
             f"TELEGRAM_EXPOSED_TOOLS hides {len(hidden)} tool(s); list any of them "
             f"after '+' to expose it: {', '.join(sorted(hidden))}",
-            file=sys.stderr,
-        )
-    if excluded:
-        print(
-            f"TELEGRAM_EXPOSED_TOOLS excludes {len(excluded)} tool(s) listed "
-            f"after '-': {', '.join(sorted(excluded))}",
             file=sys.stderr,
         )
     _transcription.validate_transcription_config()
