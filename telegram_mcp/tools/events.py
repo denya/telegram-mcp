@@ -279,13 +279,34 @@ async def _heartbeat() -> None:
                 mb = getattr(cl, "_message_box", None)
                 ago = int(time.time() - _raw_last["ts"]) if _raw_last["ts"] else None
                 top = sorted(_raw_counts.items(), key=lambda kv: -kv[1])[:6]
+                
+                # Detailed update loop diagnostics
+                loop_alive = uh is not None and not uh.done() if uh else False
+                loop_status = "alive" if loop_alive else ("done" if uh else "missing")
+                handler_count = len(getattr(cl, "_event_builders", []))
+                
                 print(
                     f"[event-feed heartbeat] client={label} connected={cl.is_connected()} "
-                    f"update_loop_alive={uh is not None and not uh.done()} queue={q.qsize() if q else '?'} "
+                    f"update_loop={loop_status} handlers={handler_count} queue={q.qsize() if q else '?'} "
                     f"mb_entries={len(getattr(mb, 'map', {}) or {})} raw_updates={sum(_raw_counts.values())} "
                     f"last_raw_s_ago={ago} top={top} feed_on={feed_enabled()} pending={len(_pending_msgs)}",
                     flush=True,
                 )
+                
+                # Warn if update loop stopped
+                if not loop_alive and cl.is_connected():
+                    log.warning(
+                        f"Client '{label}' connected but update loop not running! "
+                        f"Updates will not be received. Attempting to trigger update loop..."
+                    )
+                    # Trigger the update loop by calling a method that needs it
+                    try:
+                        await asyncio.wait_for(cl.get_me(), timeout=5.0)
+                        # After restarting update loop, catch up on missed updates
+                        await cl.catch_up()
+                        log.warning(f"Update loop restarted and catch_up complete for '{label}'.")
+                    except Exception as trigger_exc:
+                        log.warning(f"Failed to trigger update loop for '{label}': {trigger_exc}")
         except Exception as exc:
             log.error("heartbeat error: %s", type(exc).__name__)
 

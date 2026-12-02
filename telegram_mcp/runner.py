@@ -173,13 +173,50 @@ async def _serve(transport: str) -> None:
         await mcp.run_stdio_async()
 
 
+async def _keepalive_loop(label: str, client: TelegramClient) -> None:
+    """Keepalive loop per client: catch_up every 10 min, reconnect on disconnect."""
+    import logging
+    logger = logging.getLogger("telegram_mcp")
+    
+    while True:
+        try:
+            await asyncio.sleep(600)  # 10 minutes
+            if not client.is_connected():
+                logger.warning(f"Client '{label}' disconnected; reconnecting...")
+                try:
+                    await client.connect()
+                    if not await client.is_user_authorized():
+                        await client.start()
+                except Exception as conn_exc:
+                    logger.error(f"Reconnect failed for '{label}': {conn_exc}")
+                    continue
+            
+            # Gap recovery: catch up on missed updates
+            try:
+                await client.catch_up()
+            except Exception as catch_exc:
+                logger.warning(f"catch_up failed for '{label}': {catch_exc}")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error(f"Keepalive error for '{label}': {exc}")
+            await asyncio.sleep(60)
+
+
 async def _main() -> None:
+    keepalive_tasks = []
     try:
         labels = ", ".join(clients.keys())
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
         await asyncio.gather(
             *(_connect_authorized_client(label, cl) for label, cl in clients.items())
         )
+
+        # Start keepalive loops for each client
+        for label, cl in clients.items():
+            task = asyncio.create_task(_keepalive_loop(label, cl))
+            keepalive_tasks.append(task)
+        print(f"Started keepalive loops for {len(clients)} client(s).", file=sys.stderr)
 
         # Warm entity caches — StringSession has no persistent cache,
         # so fetch all dialogs once per client to populate them.
@@ -192,6 +229,12 @@ async def _main() -> None:
             async def _warm_client(label: str, cl: TelegramClient) -> None:
                 try:
                     await cl.get_dialogs()
+                    # Initial catch_up after dialogs load
+                    try:
+                        await cl.catch_up()
+                        print(f"Initial catch_up complete for '{label}'.", file=sys.stderr)
+                    except Exception:
+                        pass
                 except BotMethodInvalidError:
                     print(
                         f"Skipping entity cache pre-warm for bot client '{label}' (dialogs restricted for bots).",
@@ -263,6 +306,12 @@ async def _main() -> None:
             )
         sys.exit(1)
     finally:
+        # Cancel keepalive tasks
+        for task in keepalive_tasks:
+            task.cancel()
+        if keepalive_tasks:
+            await asyncio.gather(*keepalive_tasks, return_exceptions=True)
+        
         try:
             await asyncio.gather(
                 *(cl.disconnect() for cl in clients.values()), return_exceptions=True

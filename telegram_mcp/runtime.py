@@ -815,8 +815,15 @@ async def _force_reconnect(cl: TelegramClient):
     if not await cl.is_user_authorized():
         reconnect_logger.warning("Client not authorized after reconnect, calling start()...")
         await asyncio.wait_for(cl.start(), timeout=_RECONNECT_TIMEOUT)
+    
+    # Gap recovery: catch up on updates missed during disconnect
+    try:
+        await cl.catch_up()
+        reconnect_logger.warning("Reconnect + catch_up successful")
+    except Exception as catch_exc:
+        reconnect_logger.warning("catch_up after reconnect failed: %s", catch_exc)
+    
     _last_conn_verified[id(cl)] = time.time()
-    reconnect_logger.warning("Forced reconnect successful")
 
 
 async def ensure_connected(cl: TelegramClient = None):
