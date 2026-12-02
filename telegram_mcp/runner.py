@@ -63,48 +63,6 @@ def _session_lock_shared() -> bool:
     return raw == "shared"
 
 
-def _normalize_username(value) -> str:
-    return (value or "").strip().lstrip("@").casefold()
-
-
-def _expected_username(label: str) -> str:
-    """TELEGRAM_EXPECTED_USERNAME_<LABEL>, else TELEGRAM_EXPECTED_USERNAME; "" if unset."""
-    raw = os.getenv(f"TELEGRAM_EXPECTED_USERNAME_{label.upper()}") or os.getenv(
-        "TELEGRAM_EXPECTED_USERNAME"
-    )
-    return _normalize_username(raw)
-
-
-async def _verify_expected_username(label: str, client) -> None:
-    """Refuse to serve a session logged in to a different account."""
-    expected = _expected_username(label)
-    if not expected:
-        return
-
-    me = await client.get_me()
-    usernames = {_normalize_username(getattr(me, "username", None))}
-    for entry in getattr(me, "usernames", None) or []:
-        if getattr(entry, "active", False):
-            usernames.add(_normalize_username(getattr(entry, "username", None)))
-    usernames.discard("")
-
-    if expected in usernames:
-        return
-
-    try:
-        await client.disconnect()
-    except Exception:
-        pass
-    raise RuntimeError(
-        f"Telegram client '{label}' is logged in to a different account than "
-        f"TELEGRAM_EXPECTED_USERNAME_{label.upper()} / TELEGRAM_EXPECTED_USERNAME expects."
-    )
-
-
-class _NotAuthorized(RuntimeError):
-    """The session connects but was never logged in."""
-
-
 async def _connect_authorized_client(label, client) -> None:
     # First, prevent our own duplicate-spawn case outright: a per-session lock
     # means a second instance of this server never even attempts to connect
@@ -148,39 +106,15 @@ async def _connect_authorized_client(label, client) -> None:
             await asyncio.sleep(delay)
 
     if await client.is_user_authorized():
-        await _verify_expected_username(label, client)
         return
 
-    raise _NotAuthorized(
+    raise RuntimeError(
         f"Telegram client '{label}' is not authorized. Interactive phone login "
         "is disabled for the MCP server because it runs over stdio. Generate a "
         "session string with `uv run session_string_generator.py`, then set "
         "TELEGRAM_SESSION_STRING or TELEGRAM_SESSION_STRING_<LABEL> in .env. "
         "For existing file sessions, run the login outside the MCP server first."
     )
-
-
-async def _connect_or_skip(label, client) -> None:
-    """Connect one account; drop an optional one that was never logged in."""
-    try:
-        await _connect_authorized_client(label, client)
-    except _NotAuthorized:
-        if label not in _runtime.OPTIONAL_ACCOUNTS:
-            raise
-        lock = _session_locks.pop(label, None)
-        if lock is not None:
-            lock.release()
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        clients.pop(label, None)
-        print(
-            f"Skipping account '{label}': TELEGRAM_SESSION_NAME names a session that is not "
-            "logged in, and labelled accounts are configured. Unset TELEGRAM_SESSION_NAME "
-            "or log that session in to use it as the default account.",
-            file=sys.stderr,
-        )
 
 
 def _configure_transport_security() -> None:
@@ -220,7 +154,18 @@ async def _serve(transport: str) -> None:
         mcp.settings.port = int(os.getenv("MCP_PORT", "8765"))
         _configure_transport_security()
         if transport == "http":
-            await mcp.run_streamable_http_async()
+            listen_fd = os.getenv("BOX_LISTEN_FD", "").strip()
+            if listen_fd:
+                # box: serve on the listening socket inherited from box-mcp-supervisor.py, which keeps the
+                # port open across restarts so connected mcp-proxy clients queue instead of being refused.
+                import uvicorn
+
+                config = uvicorn.Config(
+                    mcp.streamable_http_app(), fd=int(listen_fd), log_level=mcp.settings.log_level.lower()
+                )
+                await uvicorn.Server(config).serve()
+            else:
+                await mcp.run_streamable_http_async()
         else:
             await mcp.run_sse_async()
     else:
@@ -232,8 +177,9 @@ async def _main() -> None:
     try:
         labels = ", ".join(clients.keys())
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
-        await asyncio.gather(*(_connect_or_skip(label, cl) for label, cl in list(clients.items())))
-        labels = ", ".join(clients.keys())
+        await asyncio.gather(
+            *(_connect_authorized_client(label, cl) for label, cl in clients.items())
+        )
 
         # Warm entity caches — StringSession has no persistent cache,
         # so fetch all dialogs once per client to populate them.
@@ -248,8 +194,7 @@ async def _main() -> None:
                     await cl.get_dialogs()
                 except BotMethodInvalidError:
                     print(
-                        f"Skipping entity cache pre-warm for bot client "
-                        f"'{label}' (dialogs restricted for bots).",
+                        f"Skipping entity cache pre-warm for bot client '{label}' (dialogs restricted for bots).",
                         file=sys.stderr,
                     )
                 except Exception as exc:
@@ -261,7 +206,14 @@ async def _main() -> None:
             except Exception as warm_exc:
                 print(f"Entity cache warm failed: {warm_exc}", file=sys.stderr)
 
-        asyncio.create_task(_warm_caches())
+        warm_task = asyncio.create_task(_warm_caches())
+
+        try:  # box: start the incoming-event feed (and dialog poller) at startup when TELEGRAM_EVENT_FEED=1
+            from telegram_mcp.tools.events import start_event_feed_at_startup
+
+            start_event_feed_at_startup()
+        except Exception as feed_exc:
+            print(f"Incoming event feed startup failed: {feed_exc}", file=sys.stderr)
 
         transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
 
@@ -280,8 +232,7 @@ async def _main() -> None:
             host = os.getenv("MCP_HOST", "127.0.0.1")
             port = os.getenv("MCP_PORT", "8765")
             print(
-                f"Telegram client(s) started ({labels}). Running MCP server "
-                f"({transport}) on {host}:{port}...",
+                f"Telegram client(s) started ({labels}). Running MCP server ({transport}) on {host}:{port}...",
                 file=sys.stderr,
             )
         else:
@@ -342,19 +293,13 @@ def main() -> None:
     # send_file is not exposed is a valid configuration, so the name check
     # has to see the full tool set.
     _runtime._apply_file_extension_overrides()
-    hidden, excluded = _runtime._apply_exposed_tools_mode()
+    hidden = _runtime._apply_exposed_tools_mode()
     if hidden:
         # These names are the menu for the "+" allowlist; without this line the
         # only way to find them is reading the tool annotations in the source.
         print(
             f"TELEGRAM_EXPOSED_TOOLS hides {len(hidden)} tool(s); list any of them "
             f"after '+' to expose it: {', '.join(sorted(hidden))}",
-            file=sys.stderr,
-        )
-    if excluded:
-        print(
-            f"TELEGRAM_EXPOSED_TOOLS excludes {len(excluded)} tool(s) listed "
-            f"after '-': {', '.join(sorted(excluded))}",
             file=sys.stderr,
         )
     _transcription.validate_transcription_config()

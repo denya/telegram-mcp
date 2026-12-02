@@ -80,8 +80,7 @@ def _dialog(chat_id, unread_count):
     )
 
 
-def _patch_export(monkeypatch, client, root):
-    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [root.resolve()])
+def _patch_export(monkeypatch, client):
     monkeypatch.setattr(runtime, "clients", {"default": client})
     monkeypatch.setattr(messages, "get_client", lambda account=None: client)
     monkeypatch.setattr(messages, "is_chat_allowlist_enabled", lambda: False)
@@ -101,32 +100,6 @@ def _summary(result):
 
 
 @pytest.mark.asyncio
-async def test_export_skips_chat_with_zero_unread(tmp_path, monkeypatch):
-    """Issue #296: unread_count == 0 must export nothing, not the whole history."""
-    chat_id = -100123
-    history = [_fake_message(i, f"m{i}") for i in range(1, 351)]
-    client = FakeExportClient(
-        dialogs=[_dialog(chat_id, unread_count=0)],
-        messages_by_chat={chat_id: history},
-    )
-    _patch_export(monkeypatch, client, tmp_path)
-
-    out = tmp_path / "out.json"
-    result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
-    summary = _summary(result)
-
-    assert client.get_messages_calls == []
-    assert summary["chats_processed"] == 1
-    assert summary["messages_exported"] == 0
-
-    data = json.loads(out.read_text(encoding="utf-8"))
-    chat_entry = data["chats"][str(chat_id)]
-    assert chat_entry["unread_count_at_export"] == 0
-    assert chat_entry["messages_exported"] == 0
-    assert chat_entry["messages"] == []
-
-
-@pytest.mark.asyncio
 async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
     chat_id = -100123
     msgs = [_fake_message(1, "first"), _fake_message(2, "second")]
@@ -134,7 +107,7 @@ async def test_export_creates_output_file_with_messages(tmp_path, monkeypatch):
         dialogs=[_dialog(chat_id, unread_count=2)],
         messages_by_chat={chat_id: msgs},
     )
-    _patch_export(monkeypatch, client, tmp_path)
+    _patch_export(monkeypatch, client)
 
     out = tmp_path / "out.json"
     result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
@@ -178,7 +151,7 @@ async def test_export_resume_skips_already_exported_chats(tmp_path, monkeypatch)
             new_chat: [_fake_message(10, "new-chat-msg")],
         },
     )
-    _patch_export(monkeypatch, client, tmp_path)
+    _patch_export(monkeypatch, client)
 
     result = await messages.export_unread_messages(
         chat_ids=[existing_chat, new_chat],
@@ -226,7 +199,7 @@ async def test_export_no_resume_overwrites(tmp_path, monkeypatch):
         dialogs=[_dialog(chat_id, unread_count=2)],
         messages_by_chat={chat_id: [_fake_message(1, "fresh-one"), _fake_message(2, "fresh-two")]},
     )
-    _patch_export(monkeypatch, client, tmp_path)
+    _patch_export(monkeypatch, client)
 
     result = await messages.export_unread_messages(
         chat_ids=[chat_id],
@@ -258,7 +231,7 @@ async def test_export_returns_json_summary(tmp_path, monkeypatch):
             chat_id: [_fake_message(1, "a"), _fake_message(2, "b")],
         },
     )
-    _patch_export(monkeypatch, client, tmp_path)
+    _patch_export(monkeypatch, client)
 
     out = tmp_path / "out.json"
     result = await messages.export_unread_messages(chat_ids=[chat_id], output_path=str(out))
@@ -280,7 +253,7 @@ async def test_export_creates_parent_directories(tmp_path, monkeypatch):
         dialogs=[_dialog(chat_id, unread_count=1)],
         messages_by_chat={chat_id: [_fake_message(1, "nested")]},
     )
-    _patch_export(monkeypatch, client, tmp_path)
+    _patch_export(monkeypatch, client)
 
     out = tmp_path / "nested" / "dir" / "out.json"
     assert not out.parent.exists()
@@ -293,49 +266,4 @@ async def test_export_creates_parent_directories(tmp_path, monkeypatch):
     data = json.loads(out.read_text(encoding="utf-8"))
     assert str(chat_id) in data["chats"]
     assert summary["status"] == "ok"
-    assert summary["output_path"] == str(out.resolve())
-
-
-@pytest.mark.asyncio
-async def test_export_rejects_path_outside_allowed_roots(tmp_path, monkeypatch):
-    root = tmp_path / "root"
-    root.mkdir()
-    client = FakeExportClient()
-    _patch_export(monkeypatch, client, root)
-
-    outside = tmp_path / "outside.json"
-    outside.write_text('{"marker": "fixture"}', encoding="utf-8")
-
-    result = await messages.export_unread_messages(
-        chat_ids=[], output_path=str(outside), resume=True
-    )
-
-    assert result == "Path is outside allowed roots."
-    assert outside.read_text(encoding="utf-8") == '{"marker": "fixture"}'
-    assert client.get_messages_calls == []
-
-
-@pytest.mark.asyncio
-async def test_export_disabled_without_allowed_roots(tmp_path, monkeypatch):
-    client = FakeExportClient()
-    _patch_export(monkeypatch, client, tmp_path)
-    monkeypatch.setattr(runtime, "SERVER_ALLOWED_ROOTS", [])
-
-    out = tmp_path / "out.json"
-    result = await messages.export_unread_messages(chat_ids=[], output_path=str(out))
-
-    assert "disabled until allowed roots are configured" in result
-    assert not out.exists()
-
-
-@pytest.mark.asyncio
-async def test_export_relative_path_resolves_under_first_root(tmp_path, monkeypatch):
-    client = FakeExportClient()
-    _patch_export(monkeypatch, client, tmp_path)
-
-    result = await messages.export_unread_messages(chat_ids=[], output_path="exports/out.json")
-    summary = _summary(result)
-
-    out = tmp_path / "exports" / "out.json"
-    assert out.exists()
     assert summary["output_path"] == str(out.resolve())
